@@ -1,0 +1,27 @@
+# Модели и веса
+*.pt
+*.bin
+*.safetensors
+*.ckpt
+
+# Python
+__pycache__/
+*.pyc
+
+# HuggingFace и данные
+.hf/
+hf_cache/
+dev_20240627/
+materials/
+
+# Результаты прогонов
+*.partial.json
+results_out/
+
+# Ключи и секреты
+ssh-key*
+*.pem
+.env
+
+# Временное
+*.tmp
