@@ -17,9 +17,15 @@ Linux-путей.
 
 | Файл | Что это |
 |---|---|
-| `common.py` | Единый модуль хелперов (данные BIRD, исполнение SQL, промпты, статистика, модель). Reference-версии взяты из exp11/exp12 |
+| `common.py` | Единый модуль хелперов (данные BIRD, исполнение SQL, промпты, статистика, модель, общий цикл оценки `run_evaluation`). Reference-версии взяты из exp11/exp12 |
 | `exp12_refactored.py` | Переписанный `exp12_qwen.py` (Qwen2.5-Coder-7B, A vs L) - импортирует `common.py` |
+| `exp10_xiyan_refactored.py` | Перенос exp10+exp11 на XiYanSQL-QwenCoder-7B-2504 (Таблица 2 сводки: fixed_150, primary 836, seeds, cross-DB, контроль, scale sweep, no-evidence) |
+| `exp1_4_qwen15_refactored.py` | Перенос exp1-exp4 на Qwen2.5-Coder-1.5B-Instruct (Таблица 3: seeds/scale/global-bias, A/G/L/LG+грамматика, 1000 train, уверенность) |
+| `exp9_grammar_refactored.py` | Перенос exp9: Qwen2.5-Coder-7B, руки A/L/C/LC (грамматика), --oracle и --timing |
+| `sql_grammar.py` | EBNF-грамматика из ноутбуков (sql_grammar.ipynb) + ленивый xgrammar-враппер + статическая валидация без xgrammar |
+| `exp5_6_analysis_refactored.py` | Offline-постобработка сохранённых JSON без GPU: exp5 (классификация ошибок через sqlglot), exp6 (потолок oracle-таблиц) |
 | `tests.py` | Мини-тесты чистых хелперов и сквозного пайплайна (промпт -> sqlite -> EX); работают **без torch/GPU** |
+| `tests_extra.py` | Тесты новых модулей (грамматика, exp5/exp6-анализ, argparse через заглушки); тоже **без torch/GPU** |
 | `smoke_import.py` | Проверка импорта `exp12_refactored.py` и его argparse через заглушки torch/transformers - тоже без GPU |
 | `README.md` | Этот файл |
 
@@ -119,10 +125,119 @@ SQLite-экранированием `''`) и комментарии `--` / `/* *
   `qid, db, difficulty, A, A_val, sql_a, gold, gold_ok, eval_order, L{variant:
   {ex, val, sql}}`).
 
+## Остальные эксперименты (перенесены из курсового проекта)
+
+Все скрипты ниже - структурные рефакторинги исторических exp*.py из
+`D:\univer\bird-plan-aware-sql-generator\coursework_package\02_code\experiments\`.
+Математика, промпты и протоколы сохранены (где протокол был «старый» - он
+оставлен старым намеренно, см. докстринги скриптов), чтобы цифры совпадали
+со сводкой результатов НИР.
+
+### exp10_xiyan_refactored.py - XiYanSQL-QwenCoder-7B-2504 (Таблица 2 сводки)
+
+Промпт - официальный XiYan `NL2SQLITE_TEMPLATE_EN` + M-Schema
+(`common.build_prompt_mschema`), протокол оценки - исправленный exp11,
+JSON-ключи - те же, что у exp11 (`config/n_eval/n_gold_ok/n_gold_failed/
+variants/summary/difficulty/db/per_ex`).
+
+```powershell
+# обучение bias + оценка фиксированных 150 (интерлинг inter[500:650])
+python exp10_xiyan_refactored.py --mode train_eval
+
+# primary 836: чистые примеры, не входившие в train и старый eval
+python exp10_xiyan_refactored.py --mode eval --bias-file xiyan_bias.pt `
+    --eval-ranges 400:500,650:1386
+
+# cross-DB holdout (financial, formula_1, thrombosis_prediction)
+python exp10_xiyan_refactored.py --mode train_eval --cross-db
+
+# контроль: bias обучается на перемешанных SQL
+python exp10_xiyan_refactored.py --mode train_eval --shuffle-sql `
+    --eval-ranges 400:500,650:850
+
+# абляция evidence: eval на примерах без evidence
+python exp10_xiyan_refactored.py --mode eval --bias-file xiyan_bias.pt --no-evidence
+
+# три seed'а обучения (aligned last_layer, как в оригинальных seed-прогонах)
+python exp10_xiyan_refactored.py --mode train_eval --seeds 0,1,2 `
+    --hooks last_layer --train-hook last_layer
+
+# scale sweep
+python exp10_xiyan_refactored.py --mode eval --bias-file xiyan_bias.pt `
+    --hooks last_layer --scales 0.5,0.75,1.0,1.25,1.5,2.0
+```
+
+Главные флаги: `--model` (дефолт `XGenerationLab/XiYanSQL-QwenCoder-7B-2504`),
+`--eval-ranges`, `--cross-db` / `--holdout-dbs`, `--no-evidence`,
+`--shuffle-sql`, `--seeds`, `--hooks` / `--scales` / `--train-hook`,
+`--bias-file`, `--resume`, `--limit`, `--save-every`, `--prompts-only`.
+
+### exp1_4_qwen15_refactored.py - Qwen2.5-Coder-1.5B-Instruct (Таблица 3 сводки)
+
+Флаг `--exp 1|2|3|4` выбирает эксперимент; сплиты и руки - как в оригиналах
+(exp1: 500/50, 3 seed, A/G/L0.5/L1.0/L2.0; exp2: 500/150, A/G/L/LG;
+exp3: 1000/200, A vs L + сложность; exp4: 500/200, A vs L + уверенность).
+
+```powershell
+python exp1_4_qwen15_refactored.py --exp 1          # 3 seed, масштабы, глобальный bias
+python exp1_4_qwen15_refactored.py --exp 2          # A/G/L/LG (LG требует xgrammar)
+python exp1_4_qwen15_refactored.py --exp 3          # 1000 train, A vs L
+python exp1_4_qwen15_refactored.py --exp 4          # 500 train + уверенность
+```
+
+Протокол оценки - старый (`exec_match`, gold переисполняется на каждую руку,
+таймаут 5 с): так получены опубликованные цифры, поэтому он сохранён.
+Обучение - на post-norm при инференс-хуке на pre-norm (историческое
+рассогласование). Грамматика в exp2 - лениво через `sql_grammar.py`: руки
+A/G/L работают без xgrammar, LG поднимает понятную ошибку с подсказкой
+(либо `--skip-grammar` пропускает LG).
+
+### exp9_grammar_refactored.py - Qwen2.5-Coder-7B, A/L/C/LC (грамматика)
+
+Руки: A (baseline), L (bias), C (schema-restricted грамматика),
+LC (грамматика + bias, порядок процессоров - как в exp9). Протокол и
+сплиты - exp9 (train `inter[:400]`, eval `inter[500:650]`, старый
+`exec_match`/`executable`).
+
+```powershell
+python exp9_grammar_refactored.py --mode train_eval        # A/L/C/LC
+python exp9_grammar_refactored.py --mode train_eval --timing   # + латентность по рукам
+python exp9_grammar_refactored.py --mode train_eval --oracle   # + рука O (gold-таблицы, для exp6)
+```
+
+`--timing` повторяет замер латентности из ноутбука sql_grammar.ipynb
+(там на 1.5B было -39...-40% у руки C; на 7B замеряется здесь).
+`--oracle` добавляет в per_ex руки `C_full`/`C_oracle` - вход для
+`exp5_6_analysis_refactored.py --exp 6`.
+
+### exp5_6_analysis_refactored.py - постобработка без GPU
+
+```powershell
+# exp5: классификация ошибок руки A в сохранённом JSON (нужен sqlglot)
+python exp5_6_analysis_refactored.py --exp 5 --in exp12_refactored_eval_norm.json --arm A
+
+# exp6: потолок oracle-таблиц по per_ex с руками full/oracle
+python exp5_6_analysis_refactored.py --exp 6 --in exp9_grammar_refactored.json
+```
+
+exp5 работает на любом JSON с `per_ex` формата exp11/exp12/exp10-xiyan
+(нужны `sql_a`/`gold`; рука - `--arm A|L|L:<variant>|C|LC`). exp6 требует
+per_ex с руками full/oracle - его даёт `exp9_grammar_refactored.py --oracle`.
+
+### sql_grammar.py - EBNF и xgrammar без жёсткой зависимости
+
+EBNF извлечена из ноутбука sql_grammar.ipynb (та же, что в exp2/exp6/exp9).
+`GrammarCompiler` компилирует грамматики лениво (xgrammar нужен только для
+компиляции, модуль импортируется и без него), `static_validate()` проверяет
+ключевые правила (SELECT/FROM/JOIN-ON/баланс скобок и кавычек/whitelist
+таблиц) вообще без xgrammar - на этом построены тесты.
+
 ## Как запустить
 
 Требования: `torch>=2.3`, `transformers>=4.44`, `accelerate>=0.30`; GPU ≥ 24 ГБ
-VRAM для 7B в bf16; данные BIRD dev (скачать можно скриптом из курсового проекта:
+VRAM для 7B в bf16 (1.5B - в fp16 и на меньших GPU); для грамматики -
+`xgrammar` (exp2 LG, exp9 C/LC); для exp5/exp6-анализа - `sqlglot`. Данные
+BIRD dev (скачать можно скриптом из курсового проекта:
 `D:\univer\bird-plan-aware-sql-generator\coursework_package\02_code\src\download_data.py`).
 
 ### Windows (PowerShell)
@@ -157,26 +272,52 @@ python exp12_refactored.py --mode eval --bias-file ./qwen_bias.pt
 1. **Без GPU:** `python tests.py` - 43 теста, включая контрольные точки
    McNemar: `p_exact(23,10) = 0.0351` и `p_exact(23,9) = 0.0201` - это
    опубликованные p-значения exp12 (last_layer и norm). Их воспроизведение
-   доказывает, что статистика не изменилась. Плюс `python smoke_import.py` -
-   импорт exp12_refactored и его argparse-дефолты.
-2. **Синтаксис:** `python -m py_compile common.py exp12_refactored.py tests.py smoke_import.py`.
+   доказывает, что статистика не изменилась. `python tests_extra.py` -
+   тесты грамматики (EBNF, статическая валидация), классификации exp5 на
+   синтетических SQL, oracle exp6, argparse новых скриптов через заглушки.
+   Плюс `python smoke_import.py` - импорт exp12_refactored и его
+   argparse-дефолты.
+2. **Синтаксис:** `python -m py_compile common.py sql_grammar.py exp12_refactored.py
+   exp10_xiyan_refactored.py exp1_4_qwen15_refactored.py exp9_grammar_refactored.py
+   exp5_6_analysis_refactored.py tests.py tests_extra.py smoke_import.py`.
 3. **Детерминизм обучения:** потери эпох 1-3 должны совпасть с логами exp8/exp9
    (0.2272 / 0.2102 / 0.2091) - обучение детерминировано (seed 0, фиксированный
-   порядок примеров).
+   порядок примеров). Это же - способ проверить перенос exp9_grammar_refactored.
 4. **Сравнение SQL:** прогнать `--limit 20` и сверить `sql_a` с оригинальным
-   прогоном exp12 (идеально - на той же машине/GPU; на другом железе bf16 может
+   прогоном (идеально - на той же машине/GPU; на другом железе bf16 может
    дать чуть иные логиты, это известная оговорка детерминизма, см. разбор кода,
    раздел 5.3).
-5. **Структура JSON:** `config/n_eval/.../per_ex` должны иметь те же ключи и
-   значения, что в `03_results/exp10-12/qwen_*.json`.
+5. **Структура JSON:** для exp10 - ключи `config/n_eval/.../per_ex` должны
+   совпадать с `03_results/exp10-12/*.json`; для exp1-4/exp9 - ключи
+   `seeds/summary/config`, `res/n/mcnemar/config` и т.д. с оригиналами.
+6. **Числа Таблицы 2 (XiYan):** с одним и тем же обученным bias:
+   fixed_150 A=58.0 L=60.0 (p=0.581); primary 836 A=54.7 L=54.7 (p=1.000);
+   cross-DB A=47.8 L=45.8 (p=0.185); контроль A=55.7 L=55.0 (p=0.815);
+   challenging 136 A=33.8 L=39.7 (p=0.039). Числа Таблицы 3 (1.5B): exp1
+   A=8.0/L1.0=18.0, exp2 A=22.7 (всё незначимо), exp3 21.0->18.5 (p=0.52),
+   exp4 19.5->20.0 (p=1.00); exp9: A=38.0 L=47.3 C=30.7 LC=27.3.
 
 ## Риски и что проверить перед боевым запуском
 
 - **Что уже проверено запуском** (Windows, Python 3.12, без torch/GPU/BIRD):
-  `py_compile` всех файлов, `tests.py` (43/43 PASS), `smoke_import.py`
-  (13/13 PASS). **Не запускались** только части, которым нужны
-  torch/transformers/GPU и данные BIRD: загрузка модели, обучение bias,
-  генерация. Их первая проверка - smoke `--limit 2` на целевой машине.
+  `py_compile` всех файлов, `tests.py` (43/43 PASS), `tests_extra.py`
+  (все PASS), `smoke_import.py` (13/13 PASS), exp5-анализ на реальном
+  `fixed_150.json` (A=58.0% совпало с опубликованным). **Не запускались**
+  только части, которым нужны torch/transformers/GPU/xgrammar и данные
+  BIRD: загрузка моделей, обучение bias, генерация, компиляция грамматик.
+  Их первая проверка - smoke `--limit 2` на целевой машине.
+- **Старые протоколы сохранены намеренно:** exp1-4 и exp9 воспроизводят
+  опубликованные цифры, полученные старым `exec_match` (cold-cache
+  артефакт EVAL_BUG). На исправленный протокол их НЕ переводили - это
+  изменило бы цифры. Исправленные A/L для Qwen-7B - это exp12_refactored.
+- **Чекпоинты оригиналов недоступны** (остались на ВМ): точное
+  воспроизведение exp10-прогонов требует переобучить XiYan-bias, а потом
+  гонять eval-режимы на нём. Обучение детерминировано (seed 0), так что
+  сам bias воспроизводится, но bf16 на другом железе может дать чуть иные
+  логиты (оговорка детерминизма).
+- **Грамматика требует xgrammar** только в момент компиляции: руки A/L в
+  exp9 и A/G/L в exp2 работают без него; при отсутствии пакета - понятная
+  ошибка с подсказкой, а не падение на импорте.
 - `extract_sql` стал умнее: если модель генерирует текст с незакрытой кавычкой
   до `;` или с преамбулой, результат может отличаться от старого (в старом он
   бы просто обрезался/сдвигался). Это осознанное улучшение; при сомнении
@@ -190,10 +331,14 @@ python exp12_refactored.py --mode eval --bias-file ./qwen_bias.pt
 
 ## Дальнейшие шаги (предложение)
 
-- Инициализировать git в этой папке (`.gitignore` уже готов), первый коммит -
-  текущее состояние, далее коммитить по изменениям. Исторический код остаётся
-  в `D:\univer\bird-plan-aware-sql-generator\` без git.
-- CI-проверка статистики без GPU: `tests.py` + пересчёт McNemar/CI из сохранённых
-  `per_ex` всех JSON `03_results/` (это уже делалось вручную при сверке разбора).
-- Перенос остальных экспериментов (exp10/exp11) на `common.py` - их функции
-  покрыты модулем; exp10 нужно только перевести на M-Schema промпт.
+- Коммитить по файлам/группам (порядок ниже в разделе «порядок заливки»);
+  исторический код остаётся в `D:\univer\bird-plan-aware-sql-generator\` без git.
+- CI-проверка статистики без GPU: `tests.py` + `tests_extra.py` + пересчёт
+  McNemar/CI из сохранённых `per_ex` всех JSON `03_results/` (это уже делалось
+  вручную при сверке разбора). exp5/exp6-анализ можно прогнать в CI прямо на
+  сохранённых JSON курсового проекта.
+- Прогнать exp5-классификацию на `fixed_150.json` и `primary_836_fixed.json`
+  (руки A и L) - сравнение распределений ошибок XiYan до/после bias.
+- Перевести цикл оценки exp12 на общий `common.run_evaluation` (он уже
+  используется в exp10; exp12 оставлен как есть, чтобы не трогать проверенный
+  файл).

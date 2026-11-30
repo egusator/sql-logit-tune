@@ -432,6 +432,37 @@ def eval_sql(conn, sql, gkey, timeout_s: float = 15.0, retries: int = 1):
     return 0, 0
 
 
+def exec_match(conn, pred, gold, timeout_s: float = 5.0):
+    """Старый протокол exp1-exp10: pred и gold исполняются каждый раз заново
+    с коротким таймаутом, в порядке вызова.
+
+    ВАЖНО: это историческая функция с известным артефактом (EVAL_BUG):
+    gold исполняется отдельно для каждой руки, и на холодном кэше SQLite
+    первая рука систематически не укладывается в таймаут, а вторая (тёплый
+    кэш) - укладывается. Исправленный протокол - gold_key/eval_sql выше.
+    exec_match оставлен только для экспериментов exp1-exp4/exp9, чьи
+    опубликованные цифры получены старым протоколом и должны
+    воспроизводиться 1:1.
+    """
+    if not pred:
+        return False
+    pr, _ = run_sql(conn, pred, timeout_s)
+    if pr is None:
+        return False
+    gr, _ = run_sql(conn, gold, timeout_s)
+    if gr is None:
+        return False
+    return result_key(pr) == result_key(gr)
+
+
+def executable(conn, sql, timeout_s: float = 5.0):
+    """True, если SQL исполнился без ошибки/таймаута (старый протокол)."""
+    if not sql:
+        return False
+    rows, err = run_sql(conn, sql, timeout_s)
+    return err is None
+
+
 # --------------------------------------------------------------------------- #
 # extract_sql: парсинг с учётом строковых литералов
 # --------------------------------------------------------------------------- #
@@ -577,25 +608,78 @@ def interleave(pool):
 
 
 def build_data(args, prompt_fn):
-    """Собирает train/eval по правилам exp12: примеры с непустым evidence
-    интерливаются, train = inter[train_start : train_start+n_train],
+    """Собирает train/eval по правилам exp12/exp11: примеры с непустым
+    evidence интерливаются, train = inter[train_start : train_start+n_train],
     eval = интервал eval_start/n_eval либо --eval-ranges; дальше фильтры
-    difficulty и limit. Промпты строит переданная prompt_fn (для exp12 -
-    build_exp9_prompt). Плюс проверка на пересечение train/eval по question_id.
+    difficulty и limit. Промпты строит переданная prompt_fn.
+
+    Дополнительно поддержаны режимы сплитов из exp11 (в exp12 не
+    используются, дефолты не меняют поведение exp12):
+      * no_evidence_only - eval на примерах БЕЗ evidence (train пуст);
+      * holdout_dbs - cross-DB: train без указанных баз, eval на них;
+      * stratified - per-DB стратифицированный сплит (test_frac/split_seed);
+      * qids, strip_evidence - дополнительные фильтры eval.
+
+    Плюс проверка на пересечение train/eval по question_id.
     """
     examples = load_bird_examples()
-    inter = interleave([e for e in examples if has_evidence(e)])
-    train = inter[args.train_start : args.train_start + args.n_train]
-    if getattr(args, "eval_ranges", ""):
-        evalset = []
-        for part in args.eval_ranges.split(","):
-            a, b = part.split(":")
-            evalset.extend(inter[int(a) : int(b)])
+    if getattr(args, "no_evidence_only", False):
+        pool = [e for e in examples if not has_evidence(e)]
+        inter = interleave(pool)
+        train = []
+        evalset = inter if args.n_eval <= 0 else inter[: args.n_eval]
+    elif getattr(args, "stratified", False):
+        # Per-DB сплит: каждая база попадает и в train, и в eval.
+        groups: dict[str, list] = {}
+        for e in examples:
+            if has_evidence(e):
+                groups.setdefault(e["db_id"], []).append(e)
+        rng = random.Random(getattr(args, "split_seed", 0))
+        train_rest, test_all = [], []
+        for db in sorted(groups):
+            items = groups[db][:]
+            rng.shuffle(items)
+            n_test = max(1, int(round(len(items) * getattr(args, "test_frac", 0.7))))
+            test_all.extend(items[:n_test])
+            train_rest.extend(items[n_test:])
+        train_pool = interleave(train_rest)
+        test_pool = interleave(test_all)
+        train = train_pool[: args.n_train]
+        evalset = test_pool if args.n_eval <= 0 else test_pool[: args.n_eval]
+    elif getattr(args, "holdout_dbs", ""):
+        held = {d.strip() for d in args.holdout_dbs.split(",") if d.strip()}
+        known = {e["db_id"] for e in examples}
+        missing = held - known
+        if missing:
+            raise SystemExit(f"неизвестные holdout-базы: {sorted(missing)}")
+        train_pool = interleave(
+            [e for e in examples if has_evidence(e) and e["db_id"] not in held]
+        )
+        eval_pool = interleave(
+            [e for e in examples if has_evidence(e) and e["db_id"] in held]
+        )
+        train = train_pool[: args.n_train]
+        evalset = eval_pool if args.n_eval <= 0 else eval_pool[: args.n_eval]
     else:
-        evalset = inter[args.eval_start : args.eval_start + args.n_eval]
+        inter = interleave([e for e in examples if has_evidence(e)])
+        train = inter[args.train_start : args.train_start + args.n_train]
+        if getattr(args, "eval_ranges", ""):
+            evalset = []
+            for part in args.eval_ranges.split(","):
+                a, b = part.split(":")
+                evalset.extend(inter[int(a) : int(b)])
+        else:
+            evalset = inter[args.eval_start : args.eval_start + args.n_eval]
+
+    if getattr(args, "qids", ""):
+        wanted = {int(x) for x in args.qids.split(",") if x.strip()}
+        evalset = [e for e in evalset if e.get("question_id") in wanted]
     if getattr(args, "difficulty", ""):
         wanted = {x.strip() for x in args.difficulty.split(",") if x.strip()}
         evalset = [e for e in evalset if e.get("difficulty") in wanted]
+    if getattr(args, "strip_evidence", False):
+        for e in evalset:
+            e["evidence"] = ""
     if getattr(args, "limit", 0) > 0:
         evalset = evalset[: args.limit]
     for e in train + evalset:
@@ -787,6 +871,37 @@ class ContextProcessor(LogitsProcessor):
         return scores + self.scale * (z @ self.W_up.to(scores.dtype))
 
 
+class GlobalProcessor(LogitsProcessor):
+    """Глобальный (не зависящий от контекста) bias: scores + scale * bias.
+
+    Историческая абляция exp1/exp2 (рука G): тот же обучаемый вектор на все
+    токены, без учёта скрытого состояния. Сравнение G vs L показывает,
+    что выигрыш даёт именно контекстная зависимость поправки.
+    """
+
+    def __init__(self, bias, scale: float = 1.0):
+        self.bias = bias
+        self.scale = scale
+
+    def __call__(self, input_ids, scores):
+        _require_torch()
+        return scores + self.scale * self.bias.to(scores.dtype)
+
+
+class ConfidenceRecorder(LogitsProcessor):
+    """Pass-through: записывает max-softmax-prob на каждом шаге генерации
+    (используется в exp4 для разбивки по уверенности базовой модели)."""
+
+    def __init__(self):
+        self.probs = []
+
+    def __call__(self, input_ids, scores):
+        _require_torch()
+        p = torch.softmax(scores.float(), dim=-1)
+        self.probs.append(float(p[0].max().item()))
+        return scores
+
+
 def apply_chat(tok, prompt: str) -> str:
     """Оборачивает промпт в chat-шаблон модели (как в exp11/exp12)."""
     _require_torch()
@@ -802,7 +917,8 @@ def forward_loss(tok, model, prompt: str, sql: str, tap_key: str, tap: HiddenTap
 
     Возвращает (Hp, base_p, gids) либо None, если gold пуст. Hp/base_p -
     срезы скрытых состояний и логитов на позициях токенов gold-части
-    (teacher forcing), как в exp11/exp12.
+    (teacher forcing), как в exp11/exp12. Скрытое состояние читается из
+    переданного HiddenTap (точка съёма - hook_key).
     """
     _require_torch()
     p_ids = tok(apply_chat(tok, prompt), return_tensors="pt").input_ids.to(model.device)
@@ -823,15 +939,49 @@ def forward_loss(tok, model, prompt: str, sql: str, tap_key: str, tap: HiddenTap
     return Hp, base_p, g_ids[0]
 
 
+def forward_loss_hs(tok, model, prompt: str, sql: str):
+    """Исторический вариант forward_loss из exp1-exp4/exp9/exp10.
+
+    Отличие от forward_loss: скрытые состояния берутся из
+    output_hidden_states=True (H = out.hidden_states[-1], т.е. ПОСЛЕ финальной
+    нормы), а не из хука. В старых скриптах обучение шло на post-norm, а
+    инференс-хук читал pre-norm (layers[-1]) - рассогласование, исправленное
+    только в exp11/exp12. Оставлено для воспроизведения опубликованных цифр
+    exp1-exp4 и exp9 1:1.
+    """
+    _require_torch()
+    p_ids = tok(apply_chat(tok, prompt), return_tensors="pt").input_ids.to(model.device)
+    g_ids = tok(sql, return_tensors="pt", add_special_tokens=False).input_ids.to(model.device)
+    if g_ids.shape[1] == 0:
+        return None
+    full = torch.cat([p_ids, g_ids], dim=1)
+    with torch.no_grad():
+        out = model(full, output_hidden_states=True)
+    H = out.hidden_states[-1]
+    base = out.logits
+    P = p_ids.shape[1]
+    S = g_ids.shape[1]
+    Hp = H[0, P - 1 : P - 1 + S].float()
+    base_p = base[0, P - 1 : P - 1 + S].float()
+    del out, full
+    torch.cuda.empty_cache()
+    return Hp, base_p, g_ids[0]
+
+
 def generate(tok, model, args, prompt: str, proc=None, sample_seed=None):
     """Генерация одного SQL; возвращает extract_sql(текста). Как в exp11/exp12:
     greedy по умолчанию, при --sampled seed = sample_seed одинаков для A и
-    всех L-вариантов (парное сравнение корректно)."""
+    всех L-вариантов (парное сравнение корректно).
+
+    proc может быть одним LogitsProcessor или списком (например, грамматика
+    + bias в exp9: маска токенов и обучаемая поправка применяются подряд).
+    """
     _require_torch()
     inputs = tok(apply_chat(tok, prompt), return_tensors="pt").to(model.device)
     kwargs = {}
     if proc is not None:
-        kwargs["logits_processor"] = [proc]
+        procs = proc if isinstance(proc, (list, tuple)) else [proc]
+        kwargs["logits_processor"] = list(procs)
     if args.sampled:
         kwargs.update({"do_sample": True, "temperature": args.temperature, "top_p": args.top_p})
         if sample_seed is not None:
@@ -849,3 +999,106 @@ def generate(tok, model, args, prompt: str, proc=None, sample_seed=None):
     del out, inputs
     torch.cuda.empty_cache()
     return extract_sql(gen)
+
+
+# --------------------------------------------------------------------------- #
+# Общий цикл оценки (exp11/exp12)
+# --------------------------------------------------------------------------- #
+def run_evaluation(tok, model, args, evalset, variants, processors, out_path):
+    """Цикл оценки исправленным протоколом exp11/exp12.
+
+    В exp12 этот цикл был написан прямо в main(); сюда он вынесен 1:1, чтобы
+    exp10 (XiYanSQL) использовал тот же код. Логика не менялась:
+      * gold исполняется один раз через gold_key (ретрая на холодный кэш),
+        примеры с неисполнившимся gold исключаются из сводки как gold_failed;
+      * все SQL генерируются ДО исполнения, порядок рук рандомизируется
+        (random.Random(seed*100000+qid));
+      * предсказания исполняются через eval_sql с retry;
+      * чекпоинт каждые save_every примеров в *.partial.json, --resume
+        продолжает с него;
+      * итоговый JSON - ключи exp11/exp12: config / n_eval / n_gold_ok /
+        n_gold_failed / variants / summary / difficulty / db / per_ex.
+
+    Возвращает готовый словарь result (он же сохранён в out_path).
+    """
+    partial_path = out_path.with_suffix(".partial.json")
+
+    per_ex = []
+    done = set()
+    if args.resume and partial_path.exists():
+        try:
+            prev = json.load(open(partial_path, encoding="utf-8"))
+            per_ex = prev.get("per_ex", [])
+            done = {p["qid"] for p in per_ex}
+            print(f"resumed {len(done)} examples from {partial_path}", flush=True)
+        except Exception as e:
+            print(f"resume failed: {e}", flush=True)
+
+    n_total = len(evalset)
+    for i, ex in enumerate(evalset, 1):
+        qid = ex.get("question_id", i)
+        if qid in done:
+            continue
+        conn = open_db(ex["db_id"])
+        gkey = gold_key(conn, ex["SQL"], args.gold_timeout)
+
+        sample_seed = args.seed * 100000 + int(qid)
+        sqls = {"A": generate(tok, model, args, ex["_prompt"], None, sample_seed)}
+        for v in variants:
+            sqls[v] = generate(tok, model, args, ex["_prompt"], processors[v], sample_seed)
+
+        # Рандомизация порядка исполнения: холодный кэш SQLite не может
+        # систематически помогать одной руке.
+        order = ["A"] + variants
+        if args.eval_order == "random":
+            random.Random(args.seed * 100000 + int(qid)).shuffle(order)
+        res = {}
+        for name in order:
+            res[name] = eval_sql(conn, sqls[name], gkey, args.sql_timeout, args.retries)
+
+        a_ex, a_val = res["A"]
+        rec = {
+            "qid": qid,
+            "db": ex["db_id"],
+            "difficulty": ex.get("difficulty", "?"),
+            "A": a_ex,
+            "A_val": a_val,
+            "sql_a": sqls["A"],
+            "gold": ex["SQL"],
+            "gold_ok": gkey is not None,
+            "eval_order": order,
+            "L": {},
+        }
+        for v in variants:
+            l_ex, l_val = res[v]
+            rec["L"][v] = {"ex": l_ex, "val": l_val, "sql": sqls[v]}
+        conn.close()
+        per_ex.append(rec)
+
+        if i % args.save_every == 0 or i == n_total:
+            partial = {
+                "config": vars(args),
+                "n_eval": n_total,
+                "variants": variants,
+                "per_ex": per_ex,
+            }
+            json.dump(partial, open(partial_path, "w", encoding="utf-8"), indent=2)
+            print(f"eval [{i}/{n_total}] saved partial", flush=True)
+        else:
+            print(f"eval [{i}/{n_total}] qid={qid} A={a_ex}", flush=True)
+
+    per_ex_eval = [p for p in per_ex if p.get("gold_ok", True)]
+    summary = summarize(per_ex_eval, variants)
+    result = {
+        "config": vars(args),
+        "n_eval": len(per_ex),
+        "n_gold_ok": len(per_ex_eval),
+        "n_gold_failed": len(per_ex) - len(per_ex_eval),
+        "variants": variants,
+        "summary": summary,
+        "difficulty": breakdown(per_ex_eval, variants, "difficulty"),
+        "db": breakdown(per_ex_eval, variants, "db"),
+        "per_ex": per_ex,
+    }
+    json.dump(result, open(out_path, "w", encoding="utf-8"), indent=2)
+    return result
